@@ -48,12 +48,70 @@ pub enum ServiceResult {
     Error { message: String },
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct ProviderSettings {
+    pub claude: bool,
+    pub codex: bool,
+    pub opencode: bool,
+    pub grok: bool,
+    pub antigravity: bool,
+}
+
+impl Default for ProviderSettings {
+    fn default() -> Self {
+        Self {
+            claude: true,
+            codex: true,
+            opencode: true,
+            grok: true,
+            antigravity: true,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    pub providers: ProviderSettings,
+}
+
+fn settings_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    app.path()
+        .app_config_dir()
+        .ok()
+        .or_else(|| dirs::config_dir().map(|d| d.join("codemeter")))
+        .map(|d| d.join("settings.json"))
+}
+
+fn load_settings_from_path(path: &std::path::Path) -> Settings {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Settings>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_settings_to_path(path: &std::path::Path, settings: &Settings) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Cannot create settings directory: {}", e))?;
+    }
+    let serialized = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    let tmp_path = path.with_file_name(format!("settings.json.{}.tmp", std::process::id()));
+    fs::write(&tmp_path, serialized).map_err(|e| format!("Cannot write settings.json: {}", e))?;
+    fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Cannot save settings.json: {}", e)
+    })
+}
+
 #[derive(Serialize, Clone)]
 pub struct AllUsage {
     claude: ServiceResult,
     codex: ServiceResult,
     opencode: ServiceResult,
     grok: ServiceResult,
+    antigravity: ServiceResult,
 }
 
 struct CachedResult {
@@ -68,23 +126,63 @@ struct AppState {
     codex_cache: Cache,
     opencode_cache: Cache,
     grok_cache: Cache,
+    antigravity_cache: Cache,
+    settings: Mutex<Settings>,
 }
 
 const CACHE_SECS: u64 = 300; // 5 minutes
 
 #[tauri::command]
+fn get_settings(state: tauri::State<'_, AppState>) -> Settings {
+    state.settings.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn save_settings(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    settings: Settings,
+) -> Result<(), String> {
+    let path = settings_path(&app).ok_or_else(|| "Cannot determine config directory".to_string())?;
+    write_settings_to_path(&path, &settings)?;
+    *state.settings.lock().unwrap() = settings;
+    Ok(())
+}
+
+async fn cached_if_enabled<F>(enabled: bool, cache: &Cache, fetch: F) -> ServiceResult
+where
+    F: Future<Output = ServiceResult>,
+{
+    if !enabled {
+        return ServiceResult::NotInstalled;
+    }
+    cached(cache, fetch).await
+}
+
+#[tauri::command]
 async fn get_usage(state: tauri::State<'_, AppState>) -> Result<AllUsage, ()> {
-    let (claude, codex, opencode, grok) = tokio::join!(
-        cached(&state.claude_cache, fetch_claude_usage()),
-        cached(&state.codex_cache, fetch_codex_usage()),
-        cached(&state.opencode_cache, fetch_opencode_usage()),
-        cached(&state.grok_cache, fetch_grok_usage()),
+    let providers = state.settings.lock().unwrap().providers.clone();
+    let (claude, codex, opencode, grok, antigravity) = tokio::join!(
+        cached_if_enabled(providers.claude, &state.claude_cache, fetch_claude_usage()),
+        cached_if_enabled(providers.codex, &state.codex_cache, fetch_codex_usage()),
+        cached_if_enabled(
+            providers.opencode,
+            &state.opencode_cache,
+            fetch_opencode_usage()
+        ),
+        cached_if_enabled(providers.grok, &state.grok_cache, fetch_grok_usage()),
+        cached_if_enabled(
+            providers.antigravity,
+            &state.antigravity_cache,
+            fetch_antigravity_usage()
+        ),
     );
     Ok(AllUsage {
         claude,
         codex,
         opencode,
         grok,
+        antigravity,
     })
 }
 
@@ -1074,6 +1172,378 @@ async fn fetch_grok_usage() -> ServiceResult {
     }
 }
 
+// --- Antigravity (agy) ---
+
+const ANTIGRAVITY_LOGIN_HINT: &str = "Run: agy";
+const ANTIGRAVITY_TIMEOUT_SECS: u64 = 30;
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_agy_binary() -> Option<std::path::PathBuf> {
+    // Explicit override is authoritative.
+    if let Some(raw) = std::env::var_os("ANTIGRAVITY_CLI_PATH") {
+        let path = std::path::PathBuf::from(raw);
+        return is_executable_file(&path).then_some(path);
+    }
+
+    let bin_name = if cfg!(windows) { "agy.exe" } else { "agy" };
+
+    // Check standard install locations first (GUI apps often have a minimal PATH).
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    #[cfg(target_os = "windows")]
+    if let Some(local_app_data) = dirs::data_local_dir() {
+        candidates.push(local_app_data.join("agy").join("bin").join(bin_name));
+    }
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".local").join("bin").join(bin_name));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(std::path::PathBuf::from("/opt/homebrew/bin/agy"));
+        candidates.push(std::path::PathBuf::from("/usr/local/bin/agy"));
+        candidates.push(std::path::PathBuf::from(
+            "/Applications/Antigravity.app/Contents/MacOS/agy",
+        ));
+        candidates.push(std::path::PathBuf::from(
+            "/Applications/Gemini.app/Contents/MacOS/agy",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        candidates.push(std::path::PathBuf::from("/usr/local/bin/agy"));
+        candidates.push(std::path::PathBuf::from("/usr/bin/agy"));
+    }
+
+    for path in candidates {
+        if is_executable_file(&path) {
+            return Some(path);
+        }
+    }
+
+    // Fall back to PATH lookup.
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin_name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+fn agy_text_requires_login(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "not logged in",
+        "not signed in",
+        "unauthenticated",
+        "authentication required",
+        "login required",
+        "please log in",
+        "please sign in",
+        "sign in to continue",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn agy_text_is_network_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "no such host",
+        "connection refused",
+        "connection reset",
+        "network is unreachable",
+        "deadline exceeded",
+        "i/o timeout",
+        "timed out",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn classify_agy_failure(stdout: &str, stderr: &str, code: Option<i32>) -> ServiceResult {
+    let combined = format!("{}\n{}", stderr, stdout);
+    if agy_text_requires_login(&combined) {
+        return ServiceResult::NotLoggedIn {
+            login_hint: ANTIGRAVITY_LOGIN_HINT.into(),
+        };
+    }
+    if agy_text_is_network_error(&combined) {
+        return ServiceResult::Error {
+            message: "Network error querying Antigravity".into(),
+        };
+    }
+    let message = match code {
+        Some(c) => format!("agy exited with status {}", c),
+        None => "agy failed".into(),
+    };
+    ServiceResult::Error { message }
+}
+
+fn short_antigravity_group_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("gemini") {
+        "Gemini".into()
+    } else if lower.contains("claude") && lower.contains("gpt") {
+        "Claude & GPT".into()
+    } else if trimmed.is_empty() {
+        "Quota".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn antigravity_window_meta(bucket: &serde_json::Value) -> (u8, String) {
+    let window = bucket["window"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let id = bucket["id"]
+        .as_str()
+        .or_else(|| bucket["bucketId"].as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let name = bucket["name"]
+        .as_str()
+        .or_else(|| bucket["displayName"].as_str())
+        .unwrap_or_default()
+        .trim();
+    let name_lower = name.to_ascii_lowercase();
+
+    if window == "5h"
+        || id.ends_with("-5h")
+        || name_lower.contains("five hour")
+        || name_lower.contains("5-hour")
+        || name_lower.contains("5h")
+    {
+        (0, "5h limit".into())
+    } else if window == "weekly" || id.ends_with("-weekly") || name_lower.contains("weekly") {
+        (1, "Weekly limit".into())
+    } else if window == "daily" || id.ends_with("-daily") || name_lower.contains("daily") {
+        (2, "Daily limit".into())
+    } else if window == "monthly" || id.ends_with("-monthly") || name_lower.contains("monthly") {
+        (3, "Monthly limit".into())
+    } else if !name.is_empty() {
+        (4, name.to_string())
+    } else if !id.is_empty() {
+        (4, id)
+    } else {
+        (4, "Usage".into())
+    }
+}
+
+/// Normalize an RFC3339 timestamp, treating epoch-zero sentinels (`1970-01-01T00:00:00Z`)
+/// returned for untouched buckets as absent.
+fn normalize_antigravity_reset(s: &str) -> Option<String> {
+    let dt = chrono::DateTime::parse_from_rfc3339(s).ok()?;
+    if dt.timestamp() <= 0 {
+        return None;
+    }
+    Some(dt.with_timezone(&chrono::Utc).to_rfc3339())
+}
+
+fn parse_agy_json_stdout(stdout: &str) -> Result<serde_json::Value, String> {
+    let trimmed = stdout.trim();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return Ok(v);
+    }
+    // Defensive fallback if any non-JSON prefix line was printed before the JSON report.
+    for line in trimmed.lines().rev() {
+        let line = line.trim();
+        if line.starts_with('{') {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                return Ok(v);
+            }
+        }
+    }
+    Err("Invalid JSON output from agy".into())
+}
+
+fn parse_antigravity_response(body: &serde_json::Value) -> Result<UsageData, String> {
+    let status = body["status"].as_str().unwrap_or_default();
+    if status != "SUCCESS" {
+        return Err("Unsuccessful usage report from agy".into());
+    }
+
+    let command = &body["command"];
+    if command["name"].as_str() != Some("usage") {
+        return Err("Unexpected command response from agy".into());
+    }
+
+    let groups = command["data"]["groups"]
+        .as_array()
+        .ok_or_else(|| "No quota groups in agy response".to_string())?;
+
+    struct ParsedBucket {
+        order: u8,
+        base_label: String,
+        percent: f64,
+        resets_at: Option<String>,
+    }
+
+    let mut parsed_groups: Vec<(String, Vec<ParsedBucket>)> = Vec::new();
+    for group in groups {
+        let Some(buckets) = group["buckets"].as_array() else {
+            continue;
+        };
+        let mut group_buckets: Vec<ParsedBucket> = Vec::new();
+        for bucket in buckets {
+            if bucket["disabled"].as_bool() == Some(true) {
+                continue;
+            }
+            let remaining = bucket["remaining_fraction"]
+                .as_f64()
+                .or_else(|| bucket["remainingFraction"].as_f64())
+                .or_else(|| bucket["remaining"]["remaining_fraction"].as_f64())
+                .or_else(|| bucket["remaining"]["remainingFraction"].as_f64());
+            let Some(remaining) = remaining.filter(|f| f.is_finite()) else {
+                continue;
+            };
+            let percent = ((1.0 - remaining.clamp(0.0, 1.0)) * 100.0).clamp(0.0, 100.0);
+            let resets_at = bucket["reset_time"]
+                .as_str()
+                .or_else(|| bucket["resetTime"].as_str())
+                .and_then(normalize_antigravity_reset);
+            let (order, base_label) = antigravity_window_meta(bucket);
+            group_buckets.push(ParsedBucket {
+                order,
+                base_label,
+                percent,
+                resets_at,
+            });
+        }
+        if group_buckets.is_empty() {
+            continue;
+        }
+        group_buckets.sort_by_key(|b| b.order);
+        let group_name = group["name"]
+            .as_str()
+            .or_else(|| group["displayName"].as_str())
+            .unwrap_or_default();
+        parsed_groups.push((short_antigravity_group_name(group_name), group_buckets));
+    }
+
+    if parsed_groups.is_empty() {
+        return Err("No quota buckets in agy response".into());
+    }
+
+    let show_group_suffix = parsed_groups.len() > 1;
+    let mut windows: Vec<UsageWindow> = Vec::new();
+    for (group_name, buckets) in parsed_groups {
+        for bucket in buckets {
+            let label = if show_group_suffix {
+                format!("{} ({})", bucket.base_label, group_name)
+            } else {
+                bucket.base_label
+            };
+            if windows.iter().any(|w| w.label == label) {
+                continue;
+            }
+            windows.push(UsageWindow::new(&label, bucket.percent, bucket.resets_at));
+        }
+    }
+
+    Ok(UsageData { windows })
+}
+
+async fn fetch_antigravity_usage() -> ServiceResult {
+    let Some(bin) = find_agy_binary() else {
+        return ServiceResult::NotInstalled;
+    };
+
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args([
+        "-p",
+        "/usage",
+        "--output-format",
+        "json",
+        "--print-timeout",
+        "25s",
+    ])
+    .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+    .current_dir(std::env::temp_dir())
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = match tokio::time::timeout(
+        std::time::Duration::from_secs(ANTIGRAVITY_TIMEOUT_SECS),
+        cmd.output(),
+    )
+    .await
+    {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            return ServiceResult::Error {
+                message: format!("Failed to run agy: {}", e),
+            }
+        }
+        Err(_) => {
+            return ServiceResult::Error {
+                message: "Timed out querying agy".into(),
+            }
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if !output.status.success() {
+        return classify_agy_failure(&stdout, &stderr, output.status.code());
+    }
+
+    let body = match parse_agy_json_stdout(&stdout) {
+        Ok(v) => v,
+        Err(message) => {
+            if agy_text_requires_login(&format!("{}\n{}", stderr, stdout)) {
+                return ServiceResult::NotLoggedIn {
+                    login_hint: ANTIGRAVITY_LOGIN_HINT.into(),
+                };
+            }
+            return ServiceResult::Error { message };
+        }
+    };
+
+    match parse_antigravity_response(&body) {
+        Ok(data) => ServiceResult::Ok(data),
+        Err(message) => {
+            if agy_text_requires_login(&stdout) {
+                ServiceResult::NotLoggedIn {
+                    login_hint: ANTIGRAVITY_LOGIN_HINT.into(),
+                }
+            } else {
+                ServiceResult::Error { message }
+            }
+        }
+    }
+}
+
 // --- App ---
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1084,9 +1554,20 @@ pub fn run() {
             codex_cache: Mutex::new(None),
             opencode_cache: Mutex::new(None),
             grok_cache: Mutex::new(None),
+            antigravity_cache: Mutex::new(None),
+            settings: Mutex::new(Settings::default()),
         })
-        .invoke_handler(tauri::generate_handler![get_usage])
+        .invoke_handler(tauri::generate_handler![
+            get_usage,
+            get_settings,
+            save_settings
+        ])
         .setup(|app| {
+            if let Some(path) = settings_path(app.handle()) {
+                let loaded = load_settings_from_path(&path);
+                *app.state::<AppState>().settings.lock().unwrap() = loaded;
+            }
+
             // macOS: run as an accessory (menu bar / notification center only,
             // no Dock icon and no app menu bar).
             #[cfg(target_os = "macos")]
@@ -1164,4 +1645,175 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_antigravity_usage_report_multi_group() {
+        let body = serde_json::json!({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.735,
+                                    "reset_time": "2026-12-04T17:15:04Z"
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.90,
+                                    "reset_time": "2026-11-29T08:01:35Z"
+                                }
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 1.0,
+                                    "reset_time": "1970-01-01T00:00:00Z"
+                                },
+                                {
+                                    "id": "3p-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 1.0,
+                                    "reset_time": "1970-01-01T00:00:00Z"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+
+        let data = parse_antigravity_response(&body).expect("should parse");
+        assert_eq!(data.windows.len(), 4);
+
+        assert_eq!(data.windows[0].label, "5h limit (Gemini)");
+        assert!((data.windows[0].percent - 10.0).abs() < 1e-6);
+        assert_eq!(
+            data.windows[0].resets_at.as_deref(),
+            Some("2026-11-29T08:01:35+00:00")
+        );
+
+        assert_eq!(data.windows[1].label, "Weekly limit (Gemini)");
+        assert!((data.windows[1].percent - 26.5).abs() < 1e-6);
+        assert_eq!(
+            data.windows[1].resets_at.as_deref(),
+            Some("2026-12-04T17:15:04+00:00")
+        );
+
+        assert_eq!(data.windows[2].label, "5h limit (Claude & GPT)");
+        assert!((data.windows[2].percent - 0.0).abs() < 1e-6);
+        assert_eq!(data.windows[2].resets_at, None);
+
+        assert_eq!(data.windows[3].label, "Weekly limit (Claude & GPT)");
+        assert!((data.windows[3].percent - 0.0).abs() < 1e-6);
+        assert_eq!(data.windows[3].resets_at, None);
+    }
+
+    #[test]
+    fn parse_antigravity_single_group_omits_suffix_and_skips_disabled() {
+        let body = serde_json::json!({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.5,
+                                    "reset_time": "2026-12-04T17:15:04Z"
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "window": "5h",
+                                    "disabled": true,
+                                    "remaining_fraction": 1.0
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+
+        let data = parse_antigravity_response(&body).expect("should parse");
+        assert_eq!(data.windows.len(), 1);
+        assert_eq!(data.windows[0].label, "Weekly limit");
+        assert!((data.windows[0].percent - 50.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn classify_agy_failures() {
+        match classify_agy_failure("", "Error: authentication required", Some(1)) {
+            ServiceResult::NotLoggedIn { login_hint } => assert_eq!(login_hint, "Run: agy"),
+            _ => panic!("expected NotLoggedIn"),
+        }
+        match classify_agy_failure("", "dial tcp: lookup foo: no such host", Some(1)) {
+            ServiceResult::Error { message } => assert!(message.contains("Network")),
+            _ => panic!("expected network Error"),
+        }
+    }
+
+    #[test]
+    fn parse_agy_stdout_handles_leading_noise() {
+        let raw = "Fetching usage...\n{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[]}}}\n";
+        let v = parse_agy_json_stdout(raw).expect("should extract trailing JSON");
+        assert_eq!(v["status"], "SUCCESS");
+    }
+
+    #[test]
+    fn settings_roundtrip_and_defaults() {
+        let dir = std::env::temp_dir().join(format!("codemeter-test-{}", std::process::id()));
+        let path = dir.join("settings.json");
+
+        // Missing file falls back to all providers enabled.
+        assert_eq!(load_settings_from_path(&path), Settings::default());
+
+        // Partial JSON keeps unspecified providers enabled.
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"providers":{"grok":false}}"#).unwrap();
+        let partial = load_settings_from_path(&path);
+        assert!(!partial.providers.grok);
+        assert!(partial.providers.claude);
+        assert!(partial.providers.antigravity);
+
+        // Save + reload round-trip.
+        let mut custom = Settings::default();
+        custom.providers.codex = false;
+        custom.providers.opencode = false;
+        write_settings_to_path(&path, &custom).unwrap();
+        assert_eq!(load_settings_from_path(&path), custom);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local signed-in agy CLI"]
+    async fn live_fetch_antigravity_usage() {
+        let result = fetch_antigravity_usage().await;
+        println!("{}", serde_json::to_string_pretty(&result).unwrap());
+        assert!(matches!(result, ServiceResult::Ok(_)));
+    }
 }

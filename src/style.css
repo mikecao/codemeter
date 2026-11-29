@@ -136,3 +136,119 @@ html.macos .info-panel {
   font-size: 12px;
   font-family: ui-monospace, Consolas, monospace;
 }
+
+.panel-footer {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  padding-top: 2px;
+}
+
+.icon-btn {
+  background: transparent;
+  border: none;
+  color: #6b7280;
+  padding: 4px;
+  margin-left: -4px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.settings-header .icon-btn {
+  margin-left: 0;
+  margin-right: -4px;
+}
+
+.icon-btn:hover {
+  color: var(--text-h);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.icon-btn:focus-visible,
+.toggle:focus-visible {
+  outline: 1px solid var(--text);
+  outline-offset: 2px;
+}
+
+.action-icon {
+  width: 15px;
+  height: 15px;
+  display: block;
+}
+
+.settings-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.settings-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--text-h);
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.settings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+
+.settings-provider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-h);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.toggle {
+  width: 26px;
+  height: 15px;
+  padding: 2px;
+  box-sizing: border-box;
+  border: none;
+  border-radius: 999px;
+  background: var(--border);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  transition: background 0.15s ease;
+}
+
+.toggle.on {
+  background: #22c55e;
+}
+
+.toggle-thumb {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--text-h);
+  transition: transform 0.15s ease;
+}
+
+.toggle.on .toggle-thumb {
+  transform: translateX(11px);
+}

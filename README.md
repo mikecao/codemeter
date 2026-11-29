@@ -7,7 +7,7 @@ A lightweight desktop app that tracks your AI coding tool usage limits. Lives in
 ## Features
 
 - System tray app with click-to-toggle info window
-- Tracks **Claude Code**, **Codex CLI**, **OpenCode Go** and **Grok** usage limits
+- Tracks **Claude Code**, **Codex CLI**, **OpenCode Go**, **Grok** and **Antigravity** (`agy`) usage limits
 - Shows usage percentages with progress bars for each service's rate-limit windows (5-hour, weekly, monthly — whichever the service exposes)
 - Displays reset countdowns and exact reset times
 - Auto-refreshes every 60 seconds with 5-minute API caching
@@ -40,6 +40,7 @@ Then open it normally.
   - [Codex CLI](https://github.com/openai/codex) (`codex --login`)
   - [OpenCode](https://opencode.ai/) with an [OpenCode Go](https://opencode.ai/go) subscription (`opencode auth login` → OpenCode Go)
   - [Grok](https://x.ai/cli) (`grok login`)
+  - [Antigravity CLI](https://antigravity.google/product/antigravity-cli) (`agy`)
 
 ## Development
 
@@ -64,6 +65,7 @@ Codemeter reads your existing CLI credentials and queries the usage APIs directl
 - **Codex CLI**: Reads access token from `~/.codex/auth.json`, calls the OpenAI usage API
 - **OpenCode Go**: Reads the `opencode-go` API key from `~/.local/share/opencode/auth.json` (or `$XDG_DATA_HOME/opencode/auth.json`), calls `https://opencode.ai/zen/go/v1/usage`
 - **Grok**: Reads the OIDC session from `~/.grok/auth.json` (or `$GROK_HOME/auth.json`), calls the Grok CLI billing API. Expired sessions are refreshed via `auth.x.ai` and written back, using the same `auth.json.lock` advisory lock as the Grok CLI
+- **Antigravity**: Queries `agy -p /usage --output-format json` (respecting `ANTIGRAVITY_CLI_PATH` or standard `agy` install paths, with `AGY_CLI_DISABLE_AUTO_UPDATE=true`) using your existing `agy` keyring sign-in
 
 No separate login required. CLIs that are not installed are hidden; installed-but-logged-out ones show a login hint.
 
